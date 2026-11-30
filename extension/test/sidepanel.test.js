@@ -29,7 +29,7 @@ class Element {
 }
 
 function panelHarness(fail, options = {}) {
-  const ids = ["search", "tree", "empty", "status-bar", "btn-sync", "btn-collapse-all", "btn-newline", "btn-folder", "btn-text", "editor-title", "editor-parent-label", "editor-parent", "editor-text-wrap", "editor-name", "editor-text", "editor-overlay", "editor-save", "editor-cancel", "status", "btn-config", "btn-select", "selection-actions", "selection-count", "btn-up", "btn-down", "btn-move-selected", "btn-delete-selected", "row-menu", "editor-name-label"];
+  const ids = ["search", "tree", "empty", "status-bar", "btn-copy-pending", "btn-review-conflict", "conflict-overlay", "conflict-name", "conflict-status", "conflict-base", "conflict-local", "conflict-remote", "conflict-copy-drive", "conflict-keep-drive", "conflict-keep-local", "conflict-close", "btn-sync", "btn-collapse-all", "btn-newline", "btn-folder", "btn-text", "editor-title", "editor-parent-label", "editor-parent", "editor-text-wrap", "editor-name", "editor-text", "editor-overlay", "editor-save", "editor-cancel", "status", "btn-config", "btn-select", "selection-actions", "selection-count", "btn-up", "btn-down", "btn-move-selected", "btn-delete-selected", "row-menu", "editor-name-label"];
   const elements = Object.fromEntries(ids.map((id) => [id, new Element("div")]));
   // The real markup starts with the editor dialog closed.
   elements["editor-overlay"].hidden = true;
@@ -76,7 +76,7 @@ function panelHarness(fail, options = {}) {
     importConfigs: async (files) => { imports.push(files); return options.importResult || { imported: Object.keys(files), error: "" }; },
   };
   const document = { getElementById: (id) => elements[id], createElement: (tag) => new Element(tag), createDocumentFragment: () => new Element("fragment"), addEventListener() {} };
-  const window = { PastexStore: Store, PastexDrive: drive, PastexNative: native, PastexLibrary: Library,
+  const window = { PastexPanelCommand: require("../panel-command.js"), PastexStore: Store, PastexDrive: drive, PastexNative: native, PastexLibrary: Library,
     PastexConfigSource: { create: () => ({
       chooseFile: async (handle) => {
         imports.push(handle.name);
@@ -139,6 +139,10 @@ function panelHarness(fail, options = {}) {
           return { ok: true, result };
         } catch (err) { return { ok: false, error: err.message }; }
       }
+      if (message.type === "pastex-conflict-preview") return options.conflictPreview || { ok: false, error: "No pending edit" };
+      if (message.type === "pastex-conflict-keep-drive") return options.conflictResolution || { ok: true };
+      if (message.type === "pastex-conflict-keep-local") return options.conflictResolution || { ok: true };
+      if (message.type === "pastex-export-pending") return { ok: true, changes: queue };
       if (message.type === "pastex-panel-status") {
         return { ok: true, result: { pending: queue.length } };
       }
@@ -148,6 +152,7 @@ function panelHarness(fail, options = {}) {
   };
   const storageLocal = { get: async (key) => (key in (options.storage || {}) ? { [key]: options.storage[key] } : {}), set: async () => {} };
   const context = vm.createContext({ document, window, chrome: { runtime, storage: { local: storageLocal } }, navigator: { clipboard: { writeText: async (text) => { clipboardTexts.push(text); } } }, console });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../conflict-panel.js"), "utf8"), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../sidepanel.js"), "utf8"), context);
   return { elements, records, context, imports, messages, clipboardTexts, pickerCalls: () => pickerCalls,
     progress: (message) => progress(message) };
@@ -167,7 +172,8 @@ test("side panel loads Drive items on open and displays them", async () => {
 test("side panel shows Drive errors rather than claiming an empty library", async () => {
   const { elements } = panelHarness(true);
   await settled();
-  assert.match(elements.status.textContent, /403 denied/);
+  assert.match(elements.status.title, /403 denied/);
+  assert.match(elements.status["aria-label"], /403 denied/);
   // The empty state is an empty box: the status line above it is the only place
   // a failure is written, so nothing inside the list repeats or hides it.
   assert.equal(elements.empty.hidden, false);
@@ -180,7 +186,7 @@ test("side panel keeps unreadable Drive items visible and reports the error", as
   await settled();
   assert.match(allText(elements.tree), /Synced.*⚠/);
   assert.match(allText(elements.tree), /Empty Folder/);
-  assert.match(elements.status.textContent, /1 item\(s\) could not be read/);
+  assert.match(elements.status.textContent, /1 unreadable/);
   const row = elements.tree.children.find((r) => allText(r).includes("Synced"));
   const editButton = row.children.find((child) => child.title === "Edit");
   editButton.listeners.click({ stopPropagation() {} });
@@ -191,7 +197,8 @@ test("side panel keeps unreadable Drive items visible and reports the error", as
   assert.match(editText.title, /Cannot edit: 403 denied/);
   row.listeners.click();
   await settled();
-  assert.match(elements.status.textContent, /403 denied/);
+  assert.match(elements.status.title, /403 denied/);
+  assert.match(elements.status["aria-label"], /403 denied/);
 });
 
 test("side panel edits the cache and queues the Drive write instead of calling Drive", async () => {
@@ -231,7 +238,7 @@ test("Config opens the file picker immediately and accepts whatever name it is g
   assert.equal(pickerCalls(), 1);
   await settled();
   assert.deepEqual(imports, ["my-drive-links.json"], "exactly the file the user picked is read");
-  assert.match(elements.status.textContent, /Using my-drive-links\.json/);
+  assert.match(elements.status.title, /Using my-drive-links\.json/);
   // The worker is asked to re-register sites, not to scan anything.
   assert.ok(messages.some((m) => m.type === "pastex-reload-sites"));
 });
@@ -243,7 +250,7 @@ test("side panel shows discovered Drive items before downloads finish", async ()
   await new Promise((resolve) => setTimeout(resolve, 140));
   // The status line reports progress while the bodies download, and it is the
   // only line the panel has: no separate "connected" or "checked" label.
-  assert.match(elements.status.textContent, /snippets found/);
+  assert.match(elements.status.textContent, /Loading… \d+/);
   assert.match(allText(elements.tree), /Synced/);
   assert.match(allText(elements.tree), /Empty Folder/);
   assert.equal(elements["drive-status"], undefined, "there is no second Drive line");
@@ -267,7 +274,7 @@ test("select mode prevents paste, moves multiple selected items and deletes them
   // state, the pressed style and the label carry the meaning.
   assert.doesNotMatch(String(elements["btn-select"].textContent), /Select|Done/,
     "select mode must not put a word in the button");
-  assert.match(elements["btn-select"].title, /select mode/i);
+  assert.match(elements["btn-select"].title, /selection/i);
   rowFor("B").listeners.click();
   rowFor("C").listeners.click();
   assert.equal(elements["selection-count"].textContent, "2", "the count is the number alone");
@@ -298,8 +305,8 @@ test("rename and move live in the Edit menu, not in their own row buttons", asyn
   const { elements, messages } = panelHarness(false);
   await settled();
   let row = elements.tree.children.find((r) => allText(r).includes("Synced"));
-  const buttons = row.children.filter((child) => child.className === "mini");
-  assert.deepEqual(buttons.map((child) => child.title), ["Insert with a newline", "Edit", "Delete"],
+  const buttons = row.children.filter((child) => child.className.split(" ").includes("mini"));
+  assert.deepEqual(buttons.map((child) => child.title), ["Insert without final newline", "Edit", "Delete"],
     "one Edit button, not a Rename button next to it, with the newline button leftmost");
   // A snippet offers rename, an edit of its text and a move.
   buttons[1].listeners.click({ stopPropagation() {} });
@@ -313,7 +320,7 @@ test("rename and move live in the Edit menu, not in their own row buttons", asyn
   elements["editor-cancel"].listeners.click();
   // A folder can be renamed and moved, but has no text to edit.
   const folderRow = elements.tree.children.find((r) => allText(r).includes("Empty Folder"));
-  folderRow.children.filter((child) => child.className === "mini")[1].listeners.click({ stopPropagation() {} });
+  folderRow.children.filter((child) => child.className.split(" ").includes("mini"))[1].listeners.click({ stopPropagation() {} });
   assert.deepEqual(elements["row-menu"].children.map((item) => item.textContent),
     ["Rename folder", "Move to folder…"]);
   elements["row-menu"].children[0].listeners.click({ stopPropagation() {} });
@@ -323,8 +330,8 @@ test("rename and move live in the Edit menu, not in their own row buttons", asyn
   elements.search.listeners.input({ target: elements.search });
   await new Promise((resolve) => setTimeout(resolve, 170));
   row = elements.tree.children[0];
-  assert.deepEqual(row.children.filter((child) => child.className === "mini").map((child) => child.title),
-    ["Insert with a newline", "Edit", "Delete"]);
+  assert.deepEqual(row.children.filter((child) => child.className.split(" ").includes("mini")).map((child) => child.title),
+    ["Insert without final newline", "Edit", "Delete"]);
   row.listeners.click();
   await settled();
   assert.equal(messages.filter((m) => m.type === "pastex-sidepanel-insert").length, 1);
@@ -374,7 +381,7 @@ test("a folder cannot be moved into itself or into its own content", async () =>
   const { elements } = panelHarness(false, { records });
   await settled();
   const outer = elements.tree.children.find((r) => allText(r).includes("Outer"));
-  outer.children.filter((child) => child.className === "mini")[1].listeners.click({ stopPropagation() {} });
+  outer.children.filter((child) => child.className.split(" ").includes("mini"))[1].listeners.click({ stopPropagation() {} });
   elements["row-menu"].children.find((item) => item.textContent === "Move to folder…").listeners.click({ stopPropagation() {} });
   const offered = elements["editor-parent"].children.map((option) => option.textContent);
   // The folder itself and everything inside it are not destinations.
@@ -391,33 +398,42 @@ test("a failed insertion does not silently copy the snippet", async () => {
   assert.match(elements.status.textContent, /Could not insert/);
 });
 
-test("the toolbar newline toggle appends one newline to every insert, and survives a repaint", async () => {
+test("the newline toolbar button uses a left arrow", () => {
+  const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "sidepanel.html"), "utf8");
+  assert.match(html, /id="btn-newline"[^>]*><\/button>/);
+  const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "sidepanel.css"), "utf8");
+  assert.match(css, /#btn-newline::before,\s*\.row \.mini\[data-kind="newline"\]::before/);
+  assert.match(css, /M20 12H4M4 12l6-6M4 12l6 6/);
+  assert.doesNotMatch(html, /id="btn-newline"[^>]*no-newline/);
+});
+
+test("the toolbar toggle suppresses the default trailing newline", async () => {
   const { elements, messages } = panelHarness(false);
   await settled();
   const row = () => elements.tree.children.find((r) => allText(r).includes("Synced"));
-  // Off by default: the snippet goes in verbatim.
+  // Off by default: a trailing newline is appended.
   assert.equal(elements["btn-newline"]["aria-pressed"], "false");
   row().listeners.click();
   await settled();
   const inserted = () => messages.filter((m) => m.type === "pastex-sidepanel-insert").map((m) => m.text);
-  assert.deepEqual(inserted(), ["from Google Drive"]);
-  // On: one newline is appended.
+  assert.deepEqual(inserted(), ["from Google Drive\n"]);
+  // On: no trailing newline.
   elements["btn-newline"].listeners.click();
   assert.equal(elements["btn-newline"]["aria-pressed"], "true");
-  assert.match(elements["btn-newline"].title, /on$/);
+  assert.equal(elements["btn-newline"].title, "No final newline — click to add one");
   row().listeners.click();
   await settled();
-  assert.deepEqual(inserted()[1], "from Google Drive\n");
+  assert.deepEqual(inserted()[1], "from Google Drive");
   elements["btn-newline"].listeners.click();
   assert.equal(elements["btn-newline"]["aria-pressed"], "false", "a second click turns it off");
-  assert.match(elements["btn-newline"].title, /off$/);
+  assert.equal(elements["btn-newline"].title, "Final newline on — click to remove it");
 });
 
 test("the Config button says whether a configuration exists", async () => {
   const { elements } = panelHarness(false);
   await settled();
   assert.equal(elements["btn-config"]["data-configured"], "true", "a readable configuration means configured");
-  assert.match(elements["btn-config"].title, /configured, click to choose another/);
+  assert.match(elements["btn-config"].title, /ready — change file/);
 
   // Nothing picked yet: the panel's read fails with the message that says so.
   const missing = panelHarness(false, {
@@ -425,11 +441,11 @@ test("the Config button says whether a configuration exists", async () => {
   });
   await settled();
   assert.equal(missing.elements["btn-config"]["data-configured"], "false");
-  assert.match(missing.elements["btn-config"].title, /no configuration yet/);
-  assert.match(missing.elements["btn-config"]["aria-label"], /no configuration yet/);
+  assert.match(missing.elements["btn-config"].title, /choose a file/);
+  assert.match(missing.elements["btn-config"]["aria-label"], /choose a file/);
 });
 
-test("the setting is remembered and never adds a second trailing newline", async () => {
+test("the setting is remembered and removes existing trailing newlines", async () => {
   const records = [{ id: "item1", name: "Padded.txt", mimeType: "text/plain", text: "already padded\n", parent: "root" }];
   const { elements, messages } = panelHarness(false, { records, storage: { "pastex-newline-on-insert": true } });
   await settled();
@@ -437,29 +453,31 @@ test("the setting is remembered and never adds a second trailing newline", async
   elements.tree.children[0].listeners.click();
   await settled();
   const inserted = messages.filter((m) => m.type === "pastex-sidepanel-insert").map((m) => m.text);
-  assert.deepEqual(inserted, ["already padded\n"], "one trailing newline, never two");
+  assert.deepEqual(inserted, ["already padded"], "trailing newline is removed");
 });
 
-test("the row newline button appends once and leaves the toolbar setting alone", async () => {
+test("the row button removes trailing newlines once and leaves the toolbar setting alone", async () => {
   const { elements, messages } = panelHarness(false);
   await settled();
   const row = elements.tree.children.find((r) => allText(r).includes("Synced"));
-  const newlineButton = row.children.find((child) => child.title === "Insert with a newline");
+  const newlineButton = row.children.find((child) => child.title === "Insert without final newline");
   assert.ok(newlineButton, "the newline button sits on the row");
-  const titles = row.children.filter((child) => child.className === "mini").map((child) => child.title);
-  assert.equal(titles[0], "Insert with a newline", "it is the leftmost row button, before Edit");
+  assert.equal(newlineButton["data-kind"], "newline", "the row uses the shared arrow style");
+  assert.doesNotMatch(newlineButton.className, /no-newline/, "the arrow has no strike-through class");
+  const titles = row.children.filter((child) => child.className.split(" ").includes("mini")).map((child) => child.title);
+  assert.equal(titles[0], "Insert without final newline", "it is the leftmost row button, before Edit");
   assert.equal(titles[1], "Edit");
   newlineButton.listeners.click({ stopPropagation() {} });
   await settled();
   const inserted = () => messages.filter((m) => m.type === "pastex-sidepanel-insert").map((m) => m.text);
-  assert.deepEqual(inserted(), ["from Google Drive\n"]);
+  assert.deepEqual(inserted(), ["from Google Drive"]);
   // Unlike the toolbar toggle, the row button is an action, not a mode.
   assert.equal(elements["btn-newline"]["aria-pressed"], "false");
-  // The next plain click is back to verbatim: the row button did not switch
+  // The next plain click adds a newline: the row button did not switch
   // anything on.
   elements.tree.children.find((r) => allText(r).includes("Synced")).listeners.click();
   await settled();
-  assert.deepEqual(inserted()[1], "from Google Drive");
+  assert.deepEqual(inserted()[1], "from Google Drive\n");
 });
 
 test("clipboard fallback runs only when no editable field is focused", async () => {
@@ -468,7 +486,7 @@ test("clipboard fallback runs only when no editable field is focused", async () 
   const row = elements.tree.children.find((r) => allText(r).includes("Synced"));
   row.listeners.click();
   await settled();
-  assert.deepEqual(clipboardTexts, ["from Google Drive"]);
+  assert.deepEqual(clipboardTexts, ["from Google Drive\n"]);
   assert.match(elements.status.textContent, /Copied/);
 });
 
@@ -478,14 +496,14 @@ test("the file picker reads one file and refreshes sites and Drive", async () =>
   assert.deepEqual(imports, ["my-drive-links.json"]);
   assert.ok(messages.some((m) => m.type === "pastex-reload-sites"));
   assert.ok(messages.some((m) => m.type === "pastex-panel-library" && m.force));
-  assert.match(elements.status.textContent, /Using my-drive-links\.json/);
+  assert.match(elements.status.title, /Using my-drive-links\.json/);
 });
 
 test("canceling the file picker leaves configuration unchanged", async () => {
   const { elements, imports } = panelHarness(false, { filePicker: async () => { const e = new Error("canceled"); e.name = "AbortError"; throw e; } });
   await elements["btn-config"].listeners.click();
   assert.equal(imports.length, 0);
-  assert.match(elements.status.textContent, /unchanged/);
+  assert.match(elements.status.title, /unchanged/);
 });
 
 test("collapse all folds every folder and clears an active search", async () => {
@@ -499,7 +517,7 @@ test("collapse all folds every folder and clears an active search", async () => 
   await settled(); await settled();
   assert.equal(elements.search.value, "");
   // The fold is applied to the cache and queued like any other edit.
-  assert.match(elements.status.textContent, /Saved/);
+  assert.match(elements.status.textContent, /waiting/);
   const folderRow = elements.tree.children.find((row) => allText(row).includes("Empty Folder"));
   assert.equal(folderRow.children[0].textContent, "▸");
 });
@@ -586,7 +604,32 @@ test("Sync says how many changes are held back while a site is open", async () =
   elements["btn-sync"].listeners.click();
   await settled();
   assert.equal(messages.some((message) => message.type === "pastex-panel-library"), false);
-  assert.match(elements.status.textContent, /3 waiting to sync/);
+  assert.match(elements.status.textContent, /3 waiting/);
+  assert.match(elements.status.title, /close the allowed site/);
+});
+
+test("short sync statuses retain details about refused and retained changes", async () => {
+  for (const kept of [true, false]) {
+    const { elements } = panelHarness(false, { syncResult: { ok: true, result: {
+      flushed: { sent: 0 }, deferred: false, pending: kept ? 1 : 0,
+      refused: [{ kept, error: "Drive quota problem" }],
+    } } });
+    await settled();
+    await elements["btn-sync"].listeners.click();
+    assert.equal(elements.status.textContent, kept ? "1 not synced." : "1 refused.");
+    assert.match(elements.status.title, /Drive quota problem/);
+    assert.match(elements.status["aria-label"], /Drive quota problem/);
+    assert.match(elements.status.title, kept ? /kept/ : /no longer queued/);
+  }
+});
+
+test("blocked writes keep their reason in the status details", async () => {
+  const { elements, progress } = panelHarness(false);
+  await settled();
+  progress({ blocked: true, reason: "Conflict on Drive" });
+  assert.equal(elements.status.textContent, "Not synced.");
+  assert.match(elements.status.title, /Conflict on Drive/);
+  assert.match(elements.status["aria-label"], /Saved locally/);
 });
 
 test("a cached open with a row missing its body asks the worker to fill it", async () => {
@@ -625,3 +668,57 @@ test("the toolbar icon toggles the panel and the panel no longer offers a Close 
   assert.doesNotMatch(script, /sidePanel\.close/, "the panel does not close the side panel itself");
 });
 
+
+
+test("trailing newline mode preserves internal lines and handles existing CRLF", async () => {
+  const records = [{ id: "item1", name: "Lines.txt", mimeType: "text/plain", text: "first\nsecond\r\n\n", parent: "root" }];
+  const { elements, messages } = panelHarness(false, { records });
+  await settled();
+  const inserted = () => messages.filter((m) => m.type === "pastex-sidepanel-insert").map((m) => m.text);
+  elements.tree.children[0].listeners.click(); await settled();
+  assert.equal(inserted()[0], "first\nsecond\r\n\n");
+  elements.tree.children[0].children.find((c) => c.title === "Insert without final newline").listeners.click({ stopPropagation() {} }); await settled();
+  assert.equal(inserted()[1], "first\nsecond");
+  elements["btn-newline"].listeners.click();
+  elements.tree.children[0].listeners.click(); await settled();
+  assert.equal(inserted()[2], "first\nsecond");
+});
+
+test("pending changes can be copied for private recovery", async () => {
+  const { elements, clipboardTexts } = panelHarness(false);
+  await settled();
+  elements.tree.children.find((row) => allText(row).includes("Synced")).children.find((child) => child.title === "Edit").listeners.click({ stopPropagation() {} });
+  elements["row-menu"].children.find((child) => child.textContent === "Edit text").listeners.click({ stopPropagation() {} });
+  elements["editor-text"].value = "private pending text";
+  await elements["editor-save"].listeners.click();
+  await elements["btn-copy-pending"].listeners.click();
+  assert.match(clipboardTexts[0], /private pending text/);
+  assert.match(elements.status.title, /Keep them private/);
+});
+
+
+test("conflict review shows both texts and only rebases after confirmation", async () => {
+  const review = { id: "q", name: "Note", base: "Original", local: "Local", remote: "Drive" };
+  const { elements, messages, clipboardTexts } = panelHarness(false, { conflictPreview: { ok: true, review } });
+  await settled();
+  await elements["btn-review-conflict"].listeners.click();
+  assert.equal(elements["conflict-overlay"].hidden, false);
+  assert.equal(elements["conflict-base"].value, "Original");
+  assert.equal(elements["conflict-local"].value, "Local");
+  assert.equal(elements["conflict-remote"].value, "Drive");
+  assert.equal(messages.some((m) => m.type === "pastex-conflict-keep-local"), false);
+  await elements["conflict-copy-drive"].listeners.click();
+  assert.deepEqual(clipboardTexts, ["Drive"]);
+  await elements["conflict-keep-local"].listeners.click();
+  assert.equal(messages.filter((m) => m.type === "pastex-conflict-keep-local").length, 1);
+  assert.equal(elements["conflict-overlay"].hidden, true);
+});
+
+test("canceling conflict confirmation leaves the queued edit unchanged", async () => {
+  const review = { id: "q", name: "Note", base: null, local: "Local", remote: "Drive" };
+  const { elements, messages } = panelHarness(false, { confirm: false, conflictPreview: { ok: true, review } });
+  await settled();
+  await elements["btn-review-conflict"].listeners.click();
+  await elements["conflict-keep-local"].listeners.click();
+  assert.equal(messages.some((m) => m.type === "pastex-conflict-keep-local"), false);
+});
